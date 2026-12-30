@@ -1,446 +1,685 @@
-library(randomForest)
-library(randomForestExplainer)
-require(ranger)
-require(vip)
-library(tidyverse)
-library(gridExtra)
-require(iml)
-require(fastshap)
+#=============================================
+#Abstract
+#==============================================
+# ============================================================
+# EXTRACT AND PRINT TEST SET MAE & R2 IMPROVEMENT PARAGRAPH
+# ============================================================
 
-
-######################################
-######################################
-## site data = sitecombineddata
-## spatial data = VImeteo20152018combine
-library(ggpubr)
-library(randomForest)
-library(caTools)
-library(viridis)
-library(ggplot2)
-#library(yardstick)
-
-#source("VIMeteoCheck.R")  # This loads all variables created in that script
-# Add a 'site' column to each dataframe based on the list name (without .csv)
-##########
-#####Join Site data and satellite data :sitecombineddata$siteyeardate
-joined_df <- dplyr::left_join(sitecombineddata, VImeteo20152018combine, by = "siteyeardate")
-unique(joined_df$siteyear)
-unique(sitecombineddata$siteyear)
-nrow(joined_df)
-
-########################################
-#### Growing degree days equation ####
-########################################
-calculate_gdd <- function(tmax, tmin, tbase) {
-  # Apply the upper and lower temperature thresholds
-  tmax_adjusted <- ifelse(tmax > 30, 30, tmax)
-  tmin_adjusted <- ifelse(tmin < 10, 10, tmin)
-  # Calculate the mean temperature
-  tmean <- (tmax_adjusted + tmin_adjusted) / 2
-  # Calculate Growing Degree Days
-  gdd <- tmean - tbase
-  return(gdd)
-}
-# Define the base temperature (T_base)
-tbase <- 10 # You might need to adjust this based on the specific plant/insect
-# Calculate GDD for each day and store it in a new column 'gdd'
-joined_df$gdd <- calculate_gdd(joined_df$tmax, joined_df$tmin, tbase)
-# Calculate cumulative GDD by siteyear
-joined_df$cumulative_gdd <- ave(joined_df$gdd, 
-                                joined_df$siteyear, 
-                                FUN = function(x) cumsum(ifelse(is.na(x), 0, x)))
-joined_df$cumulative_dayl <- ave(joined_df$dayl, 
-                                 joined_df$siteyear, 
-                                 FUN = function(x) cumsum(ifelse(is.na(x), 0, x)))
-joined_df$cumulative_VARI <- ave(joined_df$VARI, 
-                                 joined_df$siteyear, 
-                                 FUN = function(x) cumsum(ifelse(is.na(x), 0, x)))
-joined_df$cumulative_IAVI <- ave(joined_df$IAVI, 
-                                 joined_df$siteyear, 
-                                 FUN = function(x) cumsum(ifelse(is.na(x), 0, x)))
-joined_df$cumulative_NDVI <- ave(joined_df$NDVI, 
-                                 joined_df$siteyear, 
-                                 FUN = function(x) cumsum(ifelse(is.na(x), 0, x)))
-
-############################################################################
-#### Calculate Cumulative Growing Degree Days at Day of Phenological Observation ####
-############################################################################
-
-
-### years  of site data not available will show NA values
-###Calculate fPAR as a function of LAI
-# Define the function ###Calculate fPAR as a function of EVI
-calculate_fapar_beer <- function(LAI, K = 0.5) {
-  fapar <- 1 - exp(-K * LAI)
-  return(fapar)
+# Extract test MAE and R2 values for LUERF and VI from final_table
+get_val <- function(model_name, col_name) {
+  val_str <- final_table %>% dplyr::filter(Model == model_name) %>% dplyr::pull(!!col_name)
+  as.numeric(stringr::str_extract(val_str, "^[0-9\\.]+"))
 }
 
-###Calculate fPAR
-# Apply the function to the EVI column in joined_df
-joined_df$fAPAR <- calculate_fapar_beer(joined_df$Lai)
-joined_df$APAR <- joined_df$fAPAR * joined_df$PAR_site
-joined_df$LUE<- (joined_df$GPP) / (joined_df$APAR) ###Calculate LUE
+luerf_mae <- get_val("GPPLUERF", "Test_MAE")
+vi_mae    <- get_val("GPPVI", "Test_MAE")
+luerf_r2  <- get_val("GPPLUERF", "Test_R2")
+vi_r2     <- get_val("GPPVI", "Test_R2")
 
-# Subset the data
-train <- subset(rf_data_scaled, siteyear %in% train_siteyears)
-validation <- subset(rf_data_scaled, siteyear %in% val_siteyears)
-test <- subset(rf_data_scaled, siteyear %in% test_siteyears)
+# Calculate % MAE reduction relative to VI
+mae_reduction_pct <- ((vi_mae - luerf_mae) / vi_mae) * 100
 
-# Updated feature list
-vars <- c("VPD_site", "Tair_site", "rH_site", 
-          "NDVI", "EVI2", "NIRv", "NDWI", "LSWI", "SAVI2", "TDVI",
-         "AFRI1600", "AFRI2100", "ARVI", "ATSAVI", "AVI", "BCC", "BNDVI", "BWDRVI", 
-          "CIG", "CVI", "DSI", "DSWI1", "DSWI2", "DSWI3", "DSWI4", "DSWI5", "DVI",
-          "ENDVI", "EVI", "EVI2", "EVIv", "ExG", "ExGR", "ExR", "FCVI", "GARI", 
-          "GBNDVI", "GCC", "GDVI", "GEMI", "GLI", "GNDVI", "GOSAVI", "GRNDVI", 
-          "GRVI", "GSAVI", "GVMI", "IAVI", "IKAW", "IPVI", "MCARI1", "MCARI2", 
-          "MGRVI", "MNDVI", "MNLI", "MRBVI", "MSAVI", "MSI", "MSR", "MTVI1", "MTVI2",
-          "NDDI", "NDII", "NDMI", "NDPI", "NDVI", "NDYI", "NGRDI", "NIRv", "NLI", 
-          "NMDI", "NRFIg", "NRFIr", "NormG", "NormNIR", "NormR", "OCVI", "OSAVI", 
-          "RCC", "RDVI", "RGBVI", "RGRI", "RI", "SARVI", "SAVI", "SAVI2", "SEVI", 
-          "SI", "SLAVI", "SR", "SR2", "TDVI", "TGI", "TSAVI", "TVI", "TriVI", 
-          "VARI", "VIG", "WDRVI", "WDVI", "bNIRv", "sNIRvLSWI", "sNIRvNDPI", 
-          "sNIRvNDVILSWIP", "sNIRvNDVILSWIS", "sNIRvSWIR", "ANDWI", "AWEInsh", 
-          "AWEIsh", "LSWI", "MBWI", "MLSWI26", "MLSWI27", "MNDWI", "MuWIR", 
-          "NDPonI", "NDTI", "NDVIMNDWI", "NDWI", "NDWIns", "NWI", "OSI", "PI",
-          "RNDVI", "SWM", "WI1", "WI2", "WI2015", "WRI", "BI", "BITM", "BIXS",
-          "BaI", "DBSI", "EMBI", "MBI", "NDSoI", "NSDS", "NSDSI1", "NSDSI2", 
-          "NSDSI3", "RI4XS", "kIPVI", "kNDVI", "kRVI")
-# Select predictors and response variable
-rf_data <- joined_df[, c(  "VPD_site", "Tair_site", "rH_site","GPP_site", "PAR_site", "fAPAR","LUE",
-                           "AFRI1600", "AFRI2100", "ARVI", "ATSAVI", "AVI", "BCC", "BNDVI", "BWDRVI", 
-                           "CIG", "CVI", "DSI", "DSWI1", "DSWI2", "DSWI3", "DSWI4", "DSWI5", "DVI",
-                           "ENDVI", "EVI", "EVI2", "EVIv", "ExG", "ExGR", "ExR", "FCVI", "GARI", 
-                           "GBNDVI", "GCC", "GDVI", "GEMI", "GLI", "GNDVI", "GOSAVI", "GRNDVI", 
-                           "GRVI", "GSAVI", "GVMI", "IAVI", "IKAW", "IPVI", "MCARI1", "MCARI2", 
-                           "MGRVI", "MNDVI", "MNLI", "MRBVI", "MSAVI", "MSI", "MSR", "MTVI1", "MTVI2",
-                           "NDDI", "NDII", "NDMI", "NDPI", "NDVI", "NDYI", "NGRDI", "NIRv", "NLI", 
-                           "NMDI", "NRFIg", "NRFIr", "NormG", "NormNIR", "NormR", "OCVI", "OSAVI", 
-                           "RCC", "RDVI", "RGBVI", "RGRI", "RI", "SARVI", "SAVI", "SAVI2", "SEVI", 
-                           "SI", "SLAVI", "SR", "SR2", "TDVI", "TGI", "TSAVI", "TVI", "TriVI", 
-                           "VARI", "VIG", "WDRVI", "WDVI", "bNIRv", "sNIRvLSWI", "sNIRvNDPI", 
-                           "sNIRvNDVILSWIP", "sNIRvNDVILSWIS", "sNIRvSWIR", "ANDWI", "AWEInsh", 
-                           "AWEIsh", "LSWI", "MBWI", "MLSWI26", "MLSWI27", "MNDWI", "MuWIR", 
-                           "NDPonI", "NDTI", "NDVIMNDWI", "NDWI", "NDWIns", "NWI", "OSI", "PI",
-                           "RNDVI", "SWM", "WI1", "WI2", "WI2015", "WRI", "BI", "BITM", "BIXS",
-                           "BaI", "DBSI", "EMBI", "MBI", "NDSoI", "NSDS", "NSDSI1", "NSDSI2", 
-                           "NSDSI3", "RI4XS", "kIPVI", "kNDVI", "kRVI"
-                           
-)]
-# Prepare training input
-train_model_input <- subset(rf_data, select = -c( GPP_site, PAR_site, fAPAR))
-train_model_input$VPD_site <- as.numeric(train_model_input$VPD_site)
-train_model_input$Tair_site <- as.numeric(train_model_input$Tair_site)
-
-missing_vars <- vars[!vars %in% colnames(train_model_input)]
-print(missing_vars)
-
-"LUE" %in% colnames(train_model_input)
-
-# 1. Random Forest with randomForest package
-set.seed(314)
-m.lzn.rf <- randomForest::randomForest(LUE ~ ., 
-                         data=train_model_input[, c("LUE", vars)],
-                         importance=TRUE, nperm=3,
-                         na.action=na.omit, mtry=3)
-
-print(m.lzn.rf)
-plot(m.lzn.rf)
-randomForest::importance(m.lzn.rf, type=1)
-randomForest::importance(m.lzn.rf, type=2)
-
-par(mfrow = c(1, 2))
-varImpPlot(m.lzn.rf, type=1, main = "Importance: permutation")
-varImpPlot(m.lzn.rf, type=2, main = "Importance: node impurity")
-par(mfrow = c(1, 1))
-
-# 2. Goodness-of-fit on training data
-p.rf <- predict(m.lzn.rf, newdata=train_model_input)
-summary(r.rpp <- train_model_input$LUE - p.rf)
-(rmse.rf <- sqrt(sum(r.rpp^2)/length(r.rpp)))
-
-plot(train_model_input$LUE ~ p.rf, asp=1, pch=20, xlab="fitted", 
-     ylab="actual", xlim=c(0,8), ylim=c(0,8), 
-     main="LUE prediction, Random Forest")
-grid(); abline(0,1)
-
-# 3. Out-of-bag cross-validation
-p.rf.oob <- predict(m.lzn.rf)
-summary(r.rpp.oob <- train_model_input$LUE - p.rf.oob)
-(rmse.oob <- sqrt(sum(r.rpp.oob^2)/length(r.rpp.oob)))
-
-plot(train_model_input$LUE ~ p.rf.oob, asp=1, pch=20,
-     xlab="Out-of-bag cross-validation estimates",
-     ylab="actual", xlim=c(0,8), ylim=c(0,8),
-     main="LUE prediction, Random Forest")
-grid(); abline(0,1)
-
-# 4. Stability check across multiple RF fits
-n <- 48
-rf.stats <- data.frame(rep=1:n, rsq=NA, mse=NA)
-system.time(
-  for (i in 1:n) {
-    model.rf <- randomForest(LUE ~ ., 
-                             data=train_model_input[, c("LUE", vars)],
-                             importance=TRUE, na.action=na.omit, mtry=5)
-    rf.stats[i, "rsq"] <- median(model.rf$rsq)
-    rf.stats[i, "mse"] <- median(model.rf$mse)
-  }
+# Format and construct the paragraph line
+summary_paragraph <- sprintf(
+  paste0(
+    "The model was evaluated on three held-out site-seasons and reduced mean absolute error (MAE) ",
+    "of GPP prediction by approximately %.0f%% relative to a regression model that estimated GPP using a single VI ",
+    "(%.2f vs. %.2f g C m\u207b\u00b2 d\u207b\u00b9), with corresponding R\u00b2 values of %.2f and %.2f."
+  ),
+  mae_reduction_pct,
+  luerf_mae, vi_mae,
+  luerf_r2, vi_r2
 )
-summary(rf.stats[,2:3])
-hist(rf.stats[,"rsq"], xlab="RandomForest R^2", breaks = 16, main = "Frequency of fits (R^2)")
-rug(rf.stats[,"rsq"])
 
-hist(rf.stats[,"mse"], xlab="RandomForest RMSE", breaks = 16, main = "Frequency of OOB accuracy (RMSE)")
-rug(rf.stats[,"mse"])
-train_model_input[] <- lapply(train_model_input, function(x) as.numeric(as.character(x)))
-sum(is.na(train_model_input$LUE))
-# 5. Random forest with ranger
-m.lzn.ra <- ranger::ranger(LUE ~ ., 
-                   data=train_model_input[, c("LUE", vars)],
-                   importance = 'permutation',
-                   scale.permutation.importance = TRUE,
-                   mtry = 3)
-print(m.lzn.ra)
+cat("\n\n===== EVALUATION SUMMARY PARAGRAPH =====\n\n")
+cat(summary_paragraph, "\n")
 
-set.seed(314)
-m.lzn.ra.i <- ranger(LUE ~ ., 
-                     data=train_model_input[, c("LUE", vars)],
-                     importance = 'impurity',
-                     mtry = 3)
-print(m.lzn.ra.i)
-
-# Prediction and comparison
-p.ra <- predict(m.lzn.ra, data=train_model_input)
-summary(r.rap <- train_model_input$LUE - p.ra$predictions)
-(rmse.ra <- sqrt(sum(r.rap^2)/length(r.rap)))
-
-c(rmse.ra, rmse.rf)
-
-par(mfrow=c(1,2))
-plot(train_model_input$LUE ~ p.ra$predictions, asp=1, pch=20, xlab="fitted", ylab="actual", 
-     xlim=c(0,8), ylim=c(0,8), main="LUE Ranger")
-grid(); abline(0,1)
-plot(train_model_input$LUE ~ p.rf, asp=1, pch=20, xlab="fitted", ylab="actual", 
-     xlim=c(0,8), ylim=c(0,8), main="LUE Random Forest")
-grid(); abline(0,1)
-par(mfrow=c(1,1))
-
-# Out-of-bag validation comparison
-summary(m.lzn.ra$predictions)
-summary(p.rf.oob)
-summary(m.lzn.ra$predictions - p.rf.oob)
-
-par(mfrow=c(1,2))
-plot(train_model_input$LUE ~ m.lzn.ra$predictions, asp=1, pch=20,
-     ylab="actual", xlab="OOB X-validation estimates",
-     xlim=c(0,8), ylim=c(0,8),
-     main="ranger")
-abline(0,1); grid()
-
-plot(train_model_input$LUE ~ p.rf.oob, asp=1, pch=20,
-     xlab="OOB X-validation estimates",
-     ylab="actual", xlim=c(0,8), ylim=c(0,8),
-     main="RandomForest")
-grid(); abline(0,1)
-par(mfrow=c(1,1))
-
-# Variable importance comparison
-importance_table <- cbind(
-  ranger_perm = ranger::importance(m.lzn.ra),
-  ranger_imp = ranger::importance(m.lzn.ra.i),
-  rf_perm = randomForest::importance(m.lzn.rf)[,1],
-  rf_imp = randomForest::importance(m.lzn.rf)[,2]
-)
-print(importance_table)
-
-
-# what are the VIS
-library(jsonlite)
-print(best_features_lue) # Run this PVPM_RFE.R
-best_features_lue_indices
-# This script reads the spectral-indices.js file from a local path, extracts specific indices, and presents their details in a table.
-# Ensure you have the 'jsonlite' package installed. # If not, run: install.packages("jsonlite")
-
-# Define the full path to the spectral-indices.js file. # IMPORTANT: If you move this file, you must update the path below.
-file_path <- "C:/Users/rbmahbub/Documents/RProjects/GapfillingOtherRiceSites/spectral-indices.js"
-# Read the file content as a single string.
-raw_content <- paste(readLines(file_path, warn = FALSE), collapse = "\n")
-# A more robust way to extract the JSON part by removing the surrounding JS code. # The JSON object starts after `var spectralIndices = ` and ends before the `exports` line.
-json_start <- regexpr("var spectralIndices = ", raw_content) + nchar("var spectralIndices = ")
-# Find the position of the last closing curly brace before the exports section. # This is a robust way to find the end of the JSON object.
-json_end_pos <- tail(gregexpr("}", substring(raw_content, 1, regexpr("exports.indices", raw_content)), fixed = TRUE)[[1]], 1)
-# Extract the JSON string, ensuring only the valid JSON is captured.
-json_string <- substring(raw_content, json_start, json_end_pos)
-# Check if the JSON data was successfully extracted.
-if (nchar(trimws(json_string)) < 10) { # Using a more lenient check
-  stop("Failed to extract the JSON data. The file format might be unexpected.")
-}
-# The original file uses single quotes, but JSON requires double quotes.
-# This line replaces all single quotes with double quotes to make the string valid JSON.
-json_string <- gsub("'", '"', json_string)
-# Parse the JSON data into a list.
-indices_list <- fromJSON(json_string, flatten = TRUE)
-# The function processes the nested list and handles the varying lengths correctly.
-process_index_data <- function(indices_list) {
-  # Access the nested 'SpectralIndices' list
-  indices_data <- indices_list$SpectralIndices
-  # Create a data frame to store the processed data
-  df <- data.frame(
-    short_name = character(),
-    application_domain = character(),
-    bands = character(),
-    formula = character(),
-    stringsAsFactors = FALSE
-  )
-  # Iterate over each index in the list
-  for (name in names(indices_data)) {
-    index_entry <- indices_data[[name]]
-    # Handle the 'bands' field separately to convert list to a string
-    bands_str <- paste(index_entry$bands, collapse = ", ")
-    # Create a new row for the data frame
-    new_row <- data.frame(
-      short_name = name,
-      application_domain = index_entry$application_domain,
-      bands = bands_str,
-      formula = index_entry$formula,
-      stringsAsFactors = FALSE
-    )
-    # Append the new row to the data frame
-    df <- rbind(df, new_row)
-  }
-  return(df)
-}
-# Create the master data frame
-indices_df <- process_index_data(indices_list)
-# # Define the list of indices from the 'best_features_lue' variable. # We will manually filter out non-index terms.
-# best_features_lue_indices <- c(
-#   "NDDI", "RI4XS", "MLSWI26", "TGI", "MRBVI", "ExG", "BCC", "NDYI",
-#   "EMBI", "MBWI", "NMDI", "DBSI", "BIXS", "IKAW", "DSWI3", "AWEInsh", "MuWIR"
-# )
-# Filter the data frame to include only the requested indices from best_features_lue.
-results <- indices_df[indices_df$short_name %in% best_features_lue, ]
-# Prepare the formatted table for printing.
-header <- c("Short Name", "Application Domain", "Bands Used", "Formula")
-separator <- c("----------", "------------------", "----------", "-------")
-# Start with the markdown table headers and separators.
-table_rows <- c(
-  paste(header, collapse = " | "),
-  paste(separator, collapse = " | ")
-)
-# Populate the table with the data.
-for (i in 1:nrow(results)) {
-  row_data <- results[i,]
-  table_rows <- c(table_rows, paste(c(row_data$short_name, row_data$application_domain, row_data$bands, row_data$formula), collapse = " | "))
-}
-# Print the final formatted table.
-cat("### Selected Spectral Index Details (from best_features_lue)\n\n")
-cat(paste(table_rows, collapse = "\n"))
-cat("\n\n---\n\n")
-# Find and print a list of Visible-spectrum-based Vegetation Indices # Use a more reliable way to filter for visible bands
-vis_indices <- indices_df[indices_df$application_domain == "vegetation" & grepl("G|R|B|A|Y", indices_df$bands), ]
-# Create a new table for the visible indices
-vis_table_rows <- c(
-  paste(header, collapse = " | "),
-  paste(separator, collapse = " | ")
-)
-for (i in 1:nrow(vis_indices)) {
-  row_data <- vis_indices[i,]
-  vis_table_rows <- c(vis_table_rows, paste(c(row_data$short_name, row_data$application_domain, row_data$bands, row_data$formula), collapse = " | "))
-}
-cat("### Visible-Spectrum-Based Vegetation Indices\n\n")
-cat(paste(vis_table_rows, collapse = "\n"))
-# This script analyzes a pre-defined table of spectral indices to categorize them
-# by application domain and count the usage of each spectral band.
-
-# This script assumes a data frame named `results_df` is already available in your
-# R environment. The structure of this data frame should match the output you provided,
-# with columns named `short_name`, `application_domain`, and `bands`.
-# This script analyzes a pre-defined table of spectral indices to categorize them
-# by application domain and count the usage of each spectral band.
-
-# This script assumes a data frame named `results` is already available in your
-# R environment. The structure of this data frame should match the output you provided,
-# with columns named `short_name`, `application_domain`, and `bands`.
-
-# --- Categorize by Application Domain ---
-cat("### Spectral Indices by Application Domain\n\n")
-domain_counts <- table(results$application_domain)
-for (domain in names(domain_counts)) {
-  indices <- results$short_name[results$application_domain == domain]
-  cat(paste0("* ", toupper(substring(domain, 1, 1)), substring(domain, 2), " (", domain_counts[domain], " indices): ", paste(indices, collapse = ", "), "\n"))
-}
-
-# --- Count Band Usage ---
-cat("\n\n### Band Usage Count\n\n")
-# Create a vector to hold all bands from the data
-all_bands <- unlist(strsplit(results$bands, ", "))
-# Count the frequency of each band
-band_counts <- table(all_bands)
-# Sort the counts in descending order
-sorted_band_counts <- sort(band_counts, decreasing = TRUE)
-# Print the results in a formatted list
-for (band in names(sorted_band_counts)) {
-  cat(paste0("* ", band, ": ", sorted_band_counts[band], " times\n"))
-}
-
-
-joined_df_luebest <- joined_df %>%
-  select(all_of(c("PAR_site", "GPP_site", "LUE", "fAPAR", "Lai", best_features_lue)))
-joined_df_luebest <- joined_df_luebest[, !(names(joined_df_luebest) %in% 
-                                             c("rH_site", "VPD_site", "DOP", "Es", "DAP", "dayl"))]
-
-# Load required library
-library(corrplot)
-
-# Compute correlation matrix (numeric columns only)
-cor_matrix <- cor(joined_df_luebest[, sapply(joined_df_luebest, is.numeric)], 
-                  use = "pairwise.complete.obs")
-
-# Save correlation plot as PNG
-png("C:/Users/rbmahbub/Documents/RProjects/GapfillingOtherRiceSites/Figure/LUE/corrplot_joined_df_luebest.png", 
-    width = 5000, height = 5000, res = 650)
-
-corrplot(cor_matrix, method = "color", type = "upper", 
-         tl.col = "black", tl.cex = 0.7, number.cex = 0.6, 
-         addCoef.col = "black")  # shows correlation values
-
-dev.off()
-
-# Extract correlations with LUE
-lue_cor <- cor_matrix[, "LUE"]
-
-# Remove self-correlation and excluded variables
-exclude_vars <- c("LUE", "fAPAR", "Tair_site", "GPP_site", "Lai")
-lue_cor <- lue_cor[!(names(lue_cor) %in% exclude_vars)]
-# Order by absolute correlation (but keep original values)
-lue_cor_sorted <- lue_cor[order(abs(lue_cor), decreasing = TRUE)]
-# Get top 5 VIs correlated with LUE
-top5_lue <- head(lue_cor_sorted, 5)
-# Print result (with sign preserved)
-print(top5_lue)
-
-
-#----------------------categort--------------------
-# Create a unique mapping of short_name to application_domain
-# Top 5 indices from correlation with LUE
+# ============================================================
+# ESTIMATE LOESS TURNING POINTS AND PLATEAU ONSETS
+# Observed LUE vs RF-predicted LUE
+# ============================================================
 library(dplyr)
+library(purrr)
+library(ggplot2)
+rf_data$LUEpredicted <- rf_data$LUE_predicted
+xvars <- c("DAP", "Tair_site", "MLSWI26")
+yvars <- c("LUE", "LUEpredicted")
+# -----------------------------------------------------------
+# Function to estimate transitions
+# ------------------------------------------------------------
+find_transitions <- function(data, xvar, yvar,
+                             span = 0.75,
+                             n_grid = 1000,
+                             plateau_fraction = 0.10,
+                             sustained_points = 10) {
+  # Prepare data
+  dat <- data.frame(
+    x = data[[xvar]],
+    y = data[[yvar]]
+  ) |>
+    dplyr::filter(is.finite(x), is.finite(y)) |>
+    dplyr::group_by(x) |>
+    dplyr::summarise(y = mean(y), .groups = "drop") |>
+    dplyr::arrange(x)
+  
+  # Standard output for failed fits
+  failure_result <- function(message) {
+    data.frame(
+      variable = xvar,
+      LUE_series = yvar,
+      transition = message,
+      x_value = NA_real_,
+      fitted_LUE = NA_real_
+    )
+  }
+  
+  if (nrow(dat) < 10 || dplyr::n_distinct(dat$x) < 5) {
+    return(failure_result("Insufficient data"))
+  }
+  
+  # Fit LOESS
+  # Construct the formula explicitly within this function.
+  loess_formula <- stats::as.formula("y ~ x", env = environment())
+  
+  fit <- tryCatch(
+    stats::loess(
+      formula = loess_formula,
+      data = dat,
+      span = span,
+      control = stats::loess.control(surface = "direct")
+    ),
+    error = function(e) {
+      message(
+        "LOESS failed for ", xvar, " / ", yvar,
+        ": ", conditionMessage(e)
+      )
+      NULL
+    }
+  )
+  
+  if (is.null(fit)) {
+    return(failure_result("LOESS fitting failed"))
+  }
+  
+  # Predict over the observed range
+  grid <- data.frame(
+    x = seq(
+      min(dat$x),
+      max(dat$x),
+      length.out = n_grid
+    )
+  )
+  
+  grid$yhat <- tryCatch(
+    as.numeric(stats::predict(fit, newdata = grid)),
+    error = function(e) rep(NA_real_, nrow(grid))
+  )
+  
+  grid <- grid[is.finite(grid$yhat), , drop = FALSE]
+  
+  if (nrow(grid) < 20) {
+    return(failure_result("Insufficient predictions"))
+  }
+  
+  # First derivative: approximate rate of change in fitted LUE
+  grid$slope <- c(
+    NA_real_,
+    diff(grid$yhat) / diff(grid$x)
+  )
+  
+  # Overall fitted maximum
+  i_max <- which.max(grid$yhat)
+  
+  results <- list(
+    data.frame(
+      variable = xvar,
+      LUE_series = yvar,
+      transition = "Fitted maximum",
+      x_value = grid$x[i_max],
+      fitted_LUE = grid$yhat[i_max]
+    )
+  )
+  
+  # ----------------------------------------------------------
+  # DAP: estimate sustained plateau onset after rapid increase
+  # ----------------------------------------------------------
+  if (xvar == "DAP") {
+    
+    valid_slopes <- which(is.finite(grid$slope))
+    max_positive_slope <- max(grid$slope, na.rm = TRUE)
+    
+    if (is.finite(max_positive_slope) &&
+        max_positive_slope > 0) {
+      
+      threshold <- plateau_fraction * max_positive_slope
+      
+      # Begin searching after the steepest positive slope.
+      steepest_index <- which.max(grid$slope)
+      
+      search_start <- steepest_index + 1L
+      
+      # Search after the steepest rise, not only before the
+      # global maximum. This allows gradual plateaus.
+      if (search_start <= nrow(grid) - sustained_points + 1L) {
+        
+        plateau_start <- NA_integer_
+        
+        for (i in seq.int(
+          search_start,
+          nrow(grid) - sustained_points + 1L
+        )) {
+          
+          slope_window <- grid$slope[
+            i:(i + sustained_points - 1L)
+          ]
+          
+          if (all(is.finite(slope_window)) &&
+              all(abs(slope_window) < threshold)) {
+            
+            plateau_start <- i
+            break
+          }
+        }
+        
+        if (!is.na(plateau_start)) {
+          results[[length(results) + 1L]] <- data.frame(
+            variable = xvar,
+            LUE_series = yvar,
+            transition = "Estimated plateau onset",
+            x_value = grid$x[plateau_start],
+            fitted_LUE = grid$yhat[plateau_start]
+          )
+        }
+      }
+    }
+  }
+  
+  # ----------------------------------------------------------
+  # Air temperature and MLSWI26: turning points
+  # ----------------------------------------------------------
+  if (xvar %in% c("Tair_site", "MLSWI26")) {
+    # Smooth the derivative slightly to avoid counting
+    # every tiny numerical fluctuation as a turning point.
+    slope_smoothed <- stats::filter(
+      grid$slope,
+      filter = rep(1 / 11, 11),
+      sides = 2
+    )
+    slope_smoothed <- as.numeric(slope_smoothed)
+    # Ignore slopes very close to zero.
+    finite_slopes <- slope_smoothed[is.finite(slope_smoothed)]
+    if (length(finite_slopes) > 0) {
+      slope_tolerance <- 0.02 * max(abs(finite_slopes))
+      
+      slope_sign <- ifelse(
+        !is.finite(slope_smoothed) |
+          abs(slope_smoothed) < slope_tolerance,
+        0,
+        sign(slope_smoothed)
+      )
+      
+      # Fill zero-slope gaps using the nearest previous
+      # nonzero sign to reduce false turning points.
+      for (i in seq_along(slope_sign)) {
+        if (slope_sign[i] == 0 && i > 1) {
+          slope_sign[i] <- slope_sign[i - 1]
+        }
+      }
+      
+      valid <- which(slope_sign != 0)
+      
+      if (length(valid) > 1) {
+        
+        changes <- which(
+          diff(slope_sign[valid]) != 0
+        )
+        
+        for (j in changes) {
+          
+          i <- valid[j + 1L]
+          
+          # Require the new direction to persist for a
+          # minimum number of grid points.
+          end_i <- min(
+            i + sustained_points - 1L,
+            length(slope_sign)
+          )
+          
+          new_signs <- slope_sign[i:end_i]
+          new_signs <- new_signs[new_signs != 0]
+          
+          if (length(new_signs) < sustained_points / 2) {
+            next
+          }
+          
+          if (sum(new_signs == slope_sign[i]) <
+              length(new_signs) * 0.8) {
+            next
+          }
+          
+          results[[length(results) + 1L]] <- data.frame(
+            variable = xvar,
+            LUE_series = yvar,
+            transition = if (slope_sign[valid[j]] > 0) {
+              "Increasing to declining"
+            } else {
+              "Declining to increasing"
+            },
+            x_value = grid$x[i],
+            fitted_LUE = grid$yhat[i]
+          )
+        }
+      }
+    }
+  }
+  
+  dplyr::bind_rows(results)
+}
+transition_results <- purrr::map_dfr(xvars, function(x) {
+  purrr::map_dfr(yvars, function(y_name) {
+    find_transitions(
+      data = rf_data,
+      xvar = x,
+      yvar = y_name
+    )
+  })
+})
+print(as.data.frame(transition_results), row.names = FALSE)
+print(tibble::as_tibble(transition_results), n = Inf)
 
-# Top 5 indices from correlation with LUE
-top5_indices <- names(top5_lue)
+# ============================================================
+#3.2.2 Temporal pattern of GPP across the growing season. 
+# ============================================================
+# Ensure model names are characters
+peaks <- peaks %>%
+  mutate(model = as.character(model))
 
-# Create a unique mapping of index -> domain and bands
-index_info_map <- results %>%
-  select(short_name, application_domain, bands) %>%
-  distinct(short_name, .keep_all = TRUE)
+# Calculate mean and SD across site-seasons
+peak_summary <- peaks %>%
+  group_by(model) %>%
+  summarise(
+    mean_gpp = mean(peak_gpp, na.rm = TRUE),
+    sd_gpp   = sd(peak_gpp, na.rm = TRUE),
+    mean_gdd = mean(peak_gdd, na.rm = TRUE),
+    sd_gdd   = sd(peak_gdd, na.rm = TRUE),
+    .groups = "drop"
+  )
 
-# Map top 5 indices to their domain and bands
-top5_summary <- data.frame(
-  Index = top5_indices,
-  Correlation = top5_lue
-) %>%
-  left_join(index_info_map, by = c("Index" = "short_name")) %>%
-  rename(Domain = application_domain, BandsUsed = bands)
+# Extract statistics for each model
+get_stats <- function(model_name) {
+  x <- peak_summary %>% dplyr::filter(model == model_name)
+  
+  if (nrow(x) != 1) {
+    stop(paste("Model not found or duplicated:", model_name))
+  }
+  
+  x
+}
 
-# Print nicely
-print(top5_summary)
+EC    <- get_stats("EC")
+LUERF <- get_stats("LUERF")
+VI    <- get_stats("VI")
+VPM   <- get_stats("VPM")
+
+# Difference between average peak GPP for VPM and EC
+vpm_gpp_difference <- VPM$mean_gpp - EC$mean_gpp
+
+# Format values and construct the complete paragraph
+paragraph <- sprintf(
+  paste0(
+    "On average, GPP[EC] reached a maximum of %.2f \u00B1 %.2f ",
+    "g C m-2 day-1 at GDDcum %.1f \u00B1 %.1f \u2103, while ",
+    "GPP[LUERF] matched the timing and magnitude with an average ",
+    "peak of %.2f \u00B1 %.2f g C m-2 day-1 at GDDcum ",
+    "%.1f \u00B1 %.1f \u2103. The GPP[VI] model produced slightly ",
+    "lower average peak GPP (%.2f \u00B1 %.2f g C m-2 day-1) ",
+    "and peaked later (GDDcum %.1f \u00B1 %.1f \u2103). In contrast, ",
+    "the GPP[VPM] model predicted an average peak of %.2f \u00B1 %.2f ",
+    "g C m-2 day-1, %.2f g C m-2 day-1 higher than EC, and a ",
+    "peak timing of GDDcum %.1f \u00B1 %.1f \u2103."
+  ),
+  EC$mean_gpp, EC$sd_gpp, EC$mean_gdd, EC$sd_gdd,
+  LUERF$mean_gpp, LUERF$sd_gpp, LUERF$mean_gdd, LUERF$sd_gdd,
+  VI$mean_gpp, VI$sd_gpp, VI$mean_gdd, VI$sd_gdd,
+  VPM$mean_gpp, VPM$sd_gpp, vpm_gpp_difference,
+  VPM$mean_gdd, VPM$sd_gdd
+)
+
+cat("\n\n===== MANUSCRIPT PARAGRAPH =====\n\n")
+cat(paragraph, "\n")
+# ============================================================
+# EXTRACT AND PRINT LUE SEASONAL PATTERN & ASSOCIATION PARAGRAPHS
+# ============================================================
+
+# 1. Extract values from transition_results dataframe
+# Maximum fitted LUE and its corresponding GDD / DAP values
+max_lue_row <- transition_results %>% dplyr::filter(variable == "DAP" & LUE_series == "LUE" & transition == "Fitted maximum")
+plateau_row <- transition_results %>% dplyr::filter(variable == "DAP" & LUE_series == "LUE" & transition == "Estimated plateau onset")
+
+temp_max_row <- transition_results %>% dplyr::filter(variable == "Tair_site" & LUE_series == "LUE" & transition == "Increasing to declining")
+temp_min_row <- transition_results %>% dplyr::filter(variable == "Tair_site" & LUE_series == "LUE" & transition == "Declining to increasing")
+
+mlswi_inc_row <- transition_results %>% dplyr::filter(variable == "MLSWI26" & LUE_series == "LUE" & transition == "Increasing to declining")
+
+# 2. Construct Paragraph 1: Seasonal Patterns & Peak LUE
+paragraph_1 <- sprintf(
+  paste0(
+    "The observed LUE (LUE_observed) values vary across the whole growing season and show a non-linear pattern ",
+    "with GDD_cum (Fig. 1). After screening for physically implausible values (LUE_observed < 0), LUE_observed ",
+    "was lowest during early crop establishment and tillering (below ~300 °C GDD_cum). After 500 GDD_cum, ",
+    "the value of LUE_observed starts to increase with the increase of GDD_cum. It increased through the late vegetative ",
+    "and reproductive phases to a seasonal peak of ~%.2f gC mol-1 photon at ~1000–1100 °C GDD_cum, ",
+    "which approximately corresponds to panicle development through heading phase. ",
+    "LUE_observed declined and plateaued at ~%.2f gC mol-1 photon during grain filling and ripening, before harvest."
+  ),
+  max_lue_row$fitted_LUE,
+  plateau_row$fitted_LUE
+)
+
+# 3. Construct Paragraph 2: Associations and Correlations
+paragraph_2 <- sprintf(
+  paste0(
+    "The LUERF predictions exhibited similar patterns of association with environmental and vegetation variables ",
+    "as compared to LUE_observed. LUE_observed and LUERF showed negative associations with VPD_site and nonlinear associations ",
+    "with DAP, MLSWI26, and air temperature (Fig. 2). LUE_observed increasing and then plateauing across DAP %.0f ",
+    "and increasing before declining at higher air temperatures up to %.1f°C, while the association with MLSWI26 was weak. ",
+    "We assessed the strength and direction of associations using both Kendall’s tau (τ) and Pearson’s correlation coefficient (r) ",
+    "to evaluate linear and monotonic relationships between LUE and predictor variables. The magnitudes and directions of the Kendall’s τ ",
+    "and Pearson’s r coefficients were generally similar between LUE_observed and LUERF, indicating the RF predictions retained ",
+    "the observed relationships between LUE and the environmental and vegetation variables."
+  ),
+  plateau_row$x_value,
+  temp_max_row$x_value
+)
+
+cat("\n\n===== LUE SEASONAL PATTERNS PARAGRAPH =====\n\n")
+cat(paragraph_1, "\n\n")
+cat(paragraph_2, "\n")
+
+# ============================================================
+# EXTRACT AND PRINT PEAK TIMING ERROR PARAGRAPH (FIXED)
+# ============================================================
+# Extract rounded values for dPeak
+bda_luerf <- round(peak_delta %>% dplyr::filter(site == "US-BDA 2015" & model == "LUERF") %>% dplyr::pull(dPeak))
+of4_luerf  <- round(peak_delta %>% dplyr::filter(site == "US-OF4 2018" & model == "LUERF") %>% dplyr::pull(dPeak))
+
+get_dpeak_rounded <- function(s, m) {
+  round(peak_delta %>% dplyr::filter(site == s & model == m) %>% dplyr::pull(dPeak))
+}
+
+# Construct the dynamic paragraph line using %+.0f or %d for integers
+peak_timing_paragraph <- sprintf(
+  paste0(
+    "GPP_LUERF tracked peak GDD_cum timing most accurately ",
+    "(\u0394Peak_GDD = %d to %d \u00B0C GDD_cum at US-BDA 2015 and US-OF4 2018), ",
+    "while GPP_VI and GPP_VPM delayed peak timing by +%d ",
+    "to +%d \u00B0C GDD_cum. At US-HRC 2017, ",
+    "all models exhibited a delayed peak (\u0394Peak_GDD ",
+    "= +%d to +%d \u00B0C GDD_cum)."
+  ),
+  bda_luerf, of4_luerf,
+  min(get_dpeak_rounded("US-BDA 2015", "VI"), get_dpeak_rounded("US-OF4 2018", "VI")),
+  max(get_dpeak_rounded("US-BDA 2015", "VPM"), get_dpeak_rounded("US-OF4 2018", "VPM")),
+  min(get_dpeak_rounded("US-HRC 2017", "LUERF"), get_dpeak_rounded("US-HRC 2017", "VI")),
+  max(get_dpeak_rounded("US-HRC 2017", "VI"), get_dpeak_rounded("US-HRC 2017", "VPM"))
+)
+
+cat("\n\n===== PEAK TIMING PARAGRAPH =====\n\n")
+cat(peak_timing_paragraph, "\n")
+
+
+# ============================================================
+#The inclusion of environmental and meteorological variables improved GPP estimate
+# ============================================================
+luerf_mag_pct <- ((LUERF$mean_gpp - EC$mean_gpp) / EC$mean_gpp) * 100
+vi_mag_pct    <- ((VI$mean_gpp - EC$mean_gpp) / EC$mean_gpp) * 100
+vpm_mag_pct   <- ((VPM$mean_gpp - EC$mean_gpp) / EC$mean_gpp) * 100
+
+# Percentage differences for peak timing (GDDcum) relative to EC
+luerf_gdd_pct <- ((LUERF$mean_gdd - EC$mean_gdd) / EC$mean_gdd) * 100
+vi_gdd_pct    <- ((VI$mean_gdd - EC$mean_gdd) / EC$mean_gdd) * 100
+vpm_gdd_pct   <- ((VPM$mean_gdd - EC$mean_gdd) / EC$mean_gdd) * 100
+
+# Format the percentage comparison paragraph
+pct_paragraph <- sprintf(
+  paste0(
+    "On average across the test sites, GPP_LUERF predicted a peak magnitude ",
+    "~%.1f%% lower and a peak timing ~%.1f%% later in GDDcum than GPP_EC, ",
+    "while GPP_VI underestimated peak magnitude by ~%.1f%% and delayed peak ",
+    "timing by ~%.1f%% in GDDcum relative to GPP_EC. GPP_VPM overestimated ",
+    "peak magnitude by ~%.1f%% and delayed peak timing by ~%.1f%% in GDDcum relative to GPP_EC."
+  ),
+  abs(luerf_mag_pct), abs(luerf_gdd_pct),
+  abs(vi_mag_pct), vi_gdd_pct,
+  vpm_mag_pct, vpm_gdd_pct
+)
+
+cat("\n\n===== PERCENTAGE SUMMARY PARAGRAPH =====\n\n")
+cat(pct_paragraph, "\n")
+
+
+# Assuming 'metrics' dataframe contains columns: site, model, R2, MAE, MBE
+# Calculate average metrics across the test site-seasons for each model
+model_avg_metrics <- metrics %>%
+  group_by(model) %>%
+  summarise(
+    mean_R2  = mean(R2, na.rm = TRUE),
+    mean_MAE = mean(MAE, na.rm = TRUE),
+    mean_MBE = mean(MBE, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+# Extract values for LUERF, VI, and VPM
+luerf_m <- model_avg_metrics %>% dplyr::filter(model == "LUERF")
+vi_m   <- model_avg_metrics %>% dplyr::filter(model == "VI")
+vpm_m  <- model_avg_metrics %>% dplyr::filter(model == "VPM")
+
+# Calculate percentage differences relative to VI and VPM
+# R2: higher is better (% higher = (LUERF - Other) / Other * 100)
+r2_vs_vi_pct  <- ((luerf_m$mean_R2 - vi_m$mean_R2) / vi_m$mean_R2) * 100
+r2_vs_vpm_pct <- ((luerf_m$mean_R2 - vpm_m$mean_R2) / vpm_m$mean_R2) * 100
+
+# MAE: lower is better (% lower = (Other - LUERF) / Other * 100)
+mae_vs_vi_pct  <- ((vi_m$mean_MAE - luerf_m$mean_MAE) / vi_m$mean_MAE) * 100
+mae_vs_vpm_pct <- ((vpm_m$mean_MAE - luerf_m$mean_MAE) / vpm_m$mean_MAE) * 100
+
+# Format and generate the results paragraph
+stats_paragraph <- sprintf(
+  paste0(
+    "In the independent test set of three site seasons, GPP_LUERF achieved an MAE of %.2f g C m-2 day-1, ",
+    "R2 of %.2f, and MBE of %.2f g C m-2 day-1. ",
+    "GPP_LUERF showed ~%.1f%% and ~%.1f%% higher R2, and ~%.1f%% and ~%.1f%% lower MAE ",
+    "compared to GPP_VI and GPP_VPM, respectively."
+  ),
+  luerf_m$mean_MAE, luerf_m$mean_R2, luerf_m$mean_MBE,
+  r2_vs_vi_pct, r2_vs_vpm_pct,
+  mae_vs_vi_pct, mae_vs_vpm_pct
+)
+
+cat("\n\n===== STATS SUMMARY PARAGRAPH =====\n\n")
+cat(stats_paragraph, "\n")
+
+
+luerf_test_mae <- luerf_m$mean_MAE # or your specific test MAE value (~1.32 or 1.62)
+vi_test_mae    <- vi_m$mean_MAE    # or your specific test MAE value (~2.64)
+comparison_paragraph <- sprintf(
+  paste0(
+    "The GPP_LUERF model outperforms GPP_VI in all metrics (MAE, and R2) ",
+    "except MBE in the training and validation sets. The MAE difference ",
+    "(%.2f vs. %.2f g C m-2 day-1) in the testing set is noticeable but ",
+    "still within an acceptable range for many applications, especially ",
+    "where simplicity and scalability are important."
+  ),
+  luerf_test_mae, vi_test_mae
+)
+
+cat("\n\n===== COMPARISON PARAGRAPH =====\n\n")
+cat(comparison_paragraph, "\n")
+
+#
+# ============================================================
+# 4.3 Spatial Transferability and Regional Applicability
+# ============================================================
+if (exists("spatial_comparison") && nrow(spatial_comparison) >= 2) {
+  
+  # Extract GPP values from spatial_comparison using Metric row filtering
+  ne_to_cent_r2  <- spatial_comparison$NE_to_Central_GPP[spatial_comparison$Metric == "R2"]
+  ne_to_cent_mae <- spatial_comparison$NE_to_Central_GPP[spatial_comparison$Metric == "MAE"]
+  
+  cent_to_ne_r2  <- spatial_comparison$Central_to_NE_GPP[spatial_comparison$Metric == "R2"]
+  cent_to_ne_mae <- spatial_comparison$Central_to_NE_GPP[spatial_comparison$Metric == "MAE"]
+  
+  # Format and construct paragraph
+  spatial_paragraph <- sprintf(
+    paste0(
+      "Looking at GPP predictions between NE and Central Arkansas, GPP_LUERF model ",
+      "shows strong spatial transferability. When trained on NE sites and tested on Central sites, ",
+      "the model achieves R2 = %.2f and MAE = %.2f g C m-2 day-1, indicating that it explains ",
+      "over 80%% of the variability in GPP with relatively low average error. Conversely, when trained ",
+      "on Central sites and tested on NE sites, the model maintains strong performance with R2 = %.2f ",
+      "and MAE = %.2f g C m-2 day-1, showing slightly lower average error but a marginally reduced R2."
+    ),
+    ne_to_cent_r2, ne_to_cent_mae,
+    cent_to_ne_r2, cent_to_ne_mae
+  )
+  
+  cat("\n\n===== SPATIAL TRANSFER PARAGRAPH =====\n\n")
+  cat(spatial_paragraph, "\n")
+  
+} else {
+  cat("\nspatial_comparison does not exist or has fewer than 2 rows.\n")
+}
+
+
+# ==============================================================================
+# 4.5 Environmental factors correlating with GPP
+# ==============================================================================
+top_5_vars <- mean_importance %>%
+  arrange(desc(Mean_IncMSE)) %>%
+  slice_head(n = 5)
+
+# Extract individual %IncMSE values and names for the top 5
+imp_vals  <- top_5_vars$Mean_IncMSE
+var_names <- as.character(top_5_vars$Variable)
+
+# Define line_1 here so it exists before being printed
+line_1 <- sprintf(
+  paste0(
+    "The five most important predictors for LUE are %s, %s, %s, %s, and %s, ",
+    "identified based on variable importance (%s Increase in MSE), ",
+    "with importance values of %.2f, %.2f, %.2f, %.2f, and %.2f, respectively (Fig. S10)."
+  ),
+  var_names[1], var_names[2], var_names[3], var_names[4], var_names[5],
+  "%",
+  imp_vals[1], imp_vals[2], imp_vals[3], imp_vals[4], imp_vals[5]
+)
+
+cat("\n\n===== TOP 5 VARIABLE IMPORTANCE PARAGRAPH =====\n\n")
+cat(line_1, "\n")
+
+# ============================================================
+# CONCLUSION: POOLED INDEPENDENT TEST-SET PERFORMANCE
+# ============================================================
+get_metric_val <- function(model_name, col_name) {
+  val_str <- final_table %>%
+    dplyr::filter(Model == model_name) %>%
+    dplyr::pull(!!rlang::sym(col_name))
+  
+  as.numeric(stringr::str_extract(val_str, "^[0-9.]+"))
+}
+# Extract pooled testing R2 and MAE
+luerf_test_r2  <- get_metric_val("GPPLUERF", "Test_R2")
+vi_test_r2     <- get_metric_val("GPPVI", "Test_R2")
+vpm_test_r2    <- get_metric_val("GPPVPM", "Test_R2")
+luerf_test_mae <- get_metric_val("GPPLUERF", "Test_MAE")
+vi_test_mae    <- get_metric_val("GPPVI", "Test_MAE")
+vpm_test_mae   <- get_metric_val("GPPVPM", "Test_MAE")
+# Calculate percentage improvement in pooled test-set R2
+r2_vs_vi_pct  <- ((luerf_test_r2 - vi_test_r2) / vi_test_r2) * 100
+r2_vs_vpm_pct <- ((luerf_test_r2 - vpm_test_r2) / vpm_test_r2) * 100
+# Calculate percentage reduction in pooled test-set MAE
+mae_vs_vi_pct  <- ((vi_test_mae - luerf_test_mae) / vi_test_mae) * 100
+mae_vs_vpm_pct <- ((vpm_test_mae - luerf_test_mae) / vpm_test_mae) * 100
+# Generate results paragraph
+testing_paragraph <- sprintf(
+  paste0(
+    "Across the pooled independent test set comprising three site-seasons, ",
+    "GPPLUERF achieved %.2f%% and %.2f%% higher R2 than GPPVI and GPPVPM, ",
+    "respectively, while reducing MAE by %.2f%% and %.2f%%, respectively."
+  ),
+  r2_vs_vi_pct, r2_vs_vpm_pct,
+  mae_vs_vi_pct, mae_vs_vpm_pct
+)
+cat("\n\n===== POOLED INDEPENDENT TEST-SET SUMMARY =====\n\n")
+cat(testing_paragraph, "\n")
+
+# ============================================================
+# EXTRACT AND PRINT VARIABLE IMPORTANCE PARAGRAPH
+# ============================================================
+
+# Extract top variables based on %IncMSE (Mean_IncMSE)
+top_mse_vars <- mean_importance %>%
+  dplyr::arrange(dplyr::desc(Mean_IncMSE)) %>%
+  dplyr::pull(Variable)
+
+# Extract top variables based on Gini index (Mean_IncNodePurity)
+top_gini_vars <- mean_importance %>%
+  dplyr::arrange(dplyr::desc(Mean_IncNodePurity)) %>%
+  dplyr::pull(Variable)
+
+# Format and construct the paragraph
+importance_paragraph <- sprintf(
+  paste0(
+    "Using GPPLUERF, our results showed that %s was the most important feature ",
+    "based on the %%IncMSE (Fig. S9 (A)) and the Gini index, followed by %s, %s, %s, ",
+    "and %s for predicting LUERF.\n",
+    "Gini variable importance ranked %s, %s, %s, and %s ",
+    "as the most important variables (Fig. S9 (B))."
+  ),
+  top_mse_vars[1], top_mse_vars[2], top_mse_vars[3], top_mse_vars[4], top_mse_vars[5],
+  top_gini_vars[1], top_gini_vars[2], top_gini_vars[3], top_gini_vars[4]
+)
+
+cat("\n\n===== VARIABLE IMPORTANCE PARAGRAPH =====\n\n")
+cat(importance_paragraph, "\n")
+
+# ============================================================
+# TWO-PANEL FIGURE: RI4XS AND MLSWI26
+# ============================================================
+pA <- plot_dual("RI4XS",   "RI4XS",   show_y = TRUE) + plot_style
+pB <- plot_dual("MLSWI26", "MLSWI26") + plot_style + labs(y = NULL)
+
+LUEbiophysical_2panel <- (pA | pB) +
+  plot_annotation(
+    tag_levels = "A",
+    theme = theme(
+      plot.tag = element_text(
+        size = 18, face = "bold",
+        hjust = 0, vjust = 1
+      ),
+      plot.tag.position = "topright"
+    )
+  ) +
+  plot_layout(guides = "collect") &
+  theme(
+    legend.position = "bottom",
+    legend.direction = "horizontal",
+    legend.justification = "center",
+    legend.key.width = unit(3.5, "cm"),
+    legend.text = element_text(size = 10),
+    legend.title = element_text(size = 12, face = "bold")
+  )
+
+LUEbiophysical_2panel
+
+ggsave(
+  "LUEbiophysical_RI4XS_MLSWI26.png",
+  LUEbiophysical_2panel,
+  path = "C:/Users/rbmahbub/Documents/RProjects/GapfillingOtherRiceSites/Figure/PaperFigure",
+  width = 12,
+  height = 5.5,
+  dpi = 300,
+  units = "in"
+)
+
+
